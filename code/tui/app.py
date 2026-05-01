@@ -1,15 +1,22 @@
-"""Textual TUI: live ticket-processing dashboard.
+"""Interactive TUI: chat-style REPL for the support triage agent.
 
 Layout:
-  +---------------------------+----------------------+
-  | DataTable: tickets        | RichLog: trace panel |
-  |  status / area / type     | tool calls per row   |
-  +---------------------------+----------------------+
+  +---------------------------------------------------+
+  | RichLog: scrolling conversation (queries + traces |
+  |          + decisions)                             |
+  +---------------------------------------------------+
+  | Input: type a ticket, Enter to send               |
+  +---------------------------------------------------+
 
-Use --tui at run time. Headless mode is the default.
+Optional company prefix (case-insensitive) for routing the retrieval filter:
+  hackerrank: <text>   claude: <text>   visa: <text>
+
+CSV batch processing lives on the headless `--run` path; this TUI does not
+read or write the output CSV.
 """
 from __future__ import annotations
 
+import time
 from pathlib import Path
 from typing import Any
 
@@ -17,171 +24,203 @@ from rich.text import Text
 from textual import work
 from textual.app import App, ComposeResult
 from textual.binding import Binding
-from textual.containers import Horizontal, Vertical
-from textual.widgets import DataTable, Footer, Header, RichLog, Static
+from textual.containers import Vertical
+from textual.widgets import Footer, Header, Input, RichLog, Static
 
 import config
-from runner.csv_io import Ticket, append_output_row, init_output_csv, read_tickets
+from runner.csv_io import Ticket
 from runner.pipeline import process_ticket
 
 
-_COLS = ("#", "Company", "Subject", "Status", "Type", "Area", "Tools", "Time")
+_COMPANY_PREFIXES: dict[str, str] = {
+    "hackerrank": "HackerRank",
+    "claude": "Claude",
+    "visa": "Visa",
+}
+
+
+def _parse_input(raw: str) -> tuple[str, str]:
+    """Return (company, issue). Empty company means "Unknown / cross-domain"."""
+    s = raw.strip()
+    head, sep, rest = s.partition(":")
+    if sep and head.strip().lower() in _COMPANY_PREFIXES:
+        return _COMPANY_PREFIXES[head.strip().lower()], rest.strip()
+    return "", s
+
+
+def _trim_args(args: Any, max_len: int = 90) -> str:
+    text = repr(args)
+    if len(text) > max_len:
+        return text[: max_len - 1] + "…"
+    return text
 
 
 class TriageApp(App):
     CSS = """
     Screen { layout: vertical; }
-    #main { height: 1fr; }
-    #table_pane { width: 65%; }
-    #trace_pane { width: 35%; }
-    DataTable { height: 1fr; }
-    RichLog { height: 1fr; border: round $accent; }
+    #history { height: 1fr; border: round $accent; }
+    #input_row { height: 3; padding: 0 1; }
     #status_bar { height: 1; dock: bottom; padding: 0 1; background: $primary 10%; }
+    Input { margin: 0; }
     """
 
     BINDINGS = [
-        Binding("q", "quit", "quit"),
-        Binding("enter", "inspect", "inspect row"),
-        Binding("space", "start", "start run"),
+        Binding("ctrl+c", "quit", "quit", show=False),
+        Binding("q", "maybe_quit", "quit"),
+        Binding("ctrl+l", "clear_history", "clear"),
     ]
 
-    def __init__(self, input_csv: Path, only_row: int | None = None) -> None:
+    def __init__(self) -> None:
         super().__init__()
-        self.input_csv = input_csv
-        self.only_row = only_row
-        self.tickets: list[Ticket] = []
-        self._traces: dict[int, list[dict]] = {}
-        self._decisions: dict[int, dict] = {}
-        self._row_keys: dict[int, str] = {}
-        self._started = False
+        self._msg_counter: int = 0
+        self._busy: bool = False
+        self._run_dir: Path = config.RUNS_DIR / f"tui_{time.strftime('%Y%m%dT%H%M%S')}"
 
     def compose(self) -> ComposeResult:
         yield Header(show_clock=True)
-        with Horizontal(id="main"):
-            with Vertical(id="table_pane"):
-                yield DataTable(id="tickets")
-            with Vertical(id="trace_pane"):
-                yield RichLog(id="trace", wrap=True, highlight=True, markup=True)
-        yield Static("Press SPACE to start, ENTER to inspect, q to quit.", id="status_bar")
+        yield RichLog(id="history", wrap=True, highlight=True, markup=True)
+        with Vertical(id="input_row"):
+            yield Input(
+                placeholder='Type a ticket. Optional prefix "hackerrank:" / "claude:" / "visa:". Enter to send.',
+                id="issue",
+            )
+        yield Static("Ready. Type a ticket and press Enter. Ctrl+L clears, q quits.", id="status_bar")
         yield Footer()
 
     def on_mount(self) -> None:
-        self.tickets = read_tickets(self.input_csv)
-        if self.only_row:
-            self.tickets = [t for t in self.tickets if t.row_index == self.only_row]
-        table = self.query_one("#tickets", DataTable)
-        table.cursor_type = "row"
-        for c in _COLS:
-            table.add_column(c, key=c)
-        for t in self.tickets:
-            key = f"r{t.row_index}"
-            self._row_keys[t.row_index] = key
-            table.add_row(
-                str(t.row_index),
-                t.company or "None",
-                (t.subject or t.issue.split("\n", 1)[0])[:48],
-                "queued",
-                "",
-                "",
-                "0",
-                "",
-                key=key,
-            )
-        self.query_one("#status_bar", Static).update(
-            f"Loaded {len(self.tickets)} ticket(s) from {self.input_csv.name}. SPACE to start."
+        self._run_dir.mkdir(parents=True, exist_ok=True)
+        log = self.query_one("#history", RichLog)
+        log.write(Text("Support Triage Agent — interactive mode", style="bold cyan"))
+        log.write(Text(f"Per-message traces will be written under {self._run_dir}", style="dim"))
+        log.write(Text("─" * 60, style="dim"))
+        self.query_one("#issue", Input).focus()
+
+    # -- actions ---------------------------------------------------------- #
+
+    def action_clear_history(self) -> None:
+        self.query_one("#history", RichLog).clear()
+        self._set_status("Cleared. Ready for the next ticket.")
+
+    def action_maybe_quit(self) -> None:
+        # Don't quit if the user is mid-typing a 'q' inside the Input.
+        focused = self.focused
+        if isinstance(focused, Input):
+            return
+        self.exit()
+
+    # -- input submission ------------------------------------------------- #
+
+    def on_input_submitted(self, event: Input.Submitted) -> None:
+        if event.input.id != "issue":
+            return
+        if self._busy:
+            self.bell()
+            return
+        raw = event.value
+        event.input.value = ""
+        if not raw or not raw.strip():
+            return
+
+        company, issue = _parse_input(raw)
+        self._msg_counter += 1
+        ticket = Ticket(
+            row_index=self._msg_counter,
+            issue=issue,
+            subject="",
+            company=company,
         )
 
-    def action_start(self) -> None:
-        if self._started:
-            return
-        self._started = True
-        init_output_csv(config.OUTPUT_CSV)
-        self._run_dir = config.RUNS_DIR / "tui_" + __import__("time").strftime("%Y%m%dT%H%M%S")
-        self._run_dir.mkdir(parents=True, exist_ok=True)
-        self.process_all()
+        log = self.query_one("#history", RichLog)
+        label = company if company else "—"
+        log.write(Text(f"> [{label}] {issue}", style="bold magenta"))
 
-    def action_inspect(self) -> None:
-        table = self.query_one("#tickets", DataTable)
-        try:
-            cursor = table.cursor_row
-            if cursor < 0 or cursor >= len(self.tickets):
-                return
-            t = self.tickets[cursor]
-        except Exception:
-            return
-        self._render_trace(t.row_index)
+        self._busy = True
+        event.input.disabled = True
+        self._set_status(f"Thinking… (msg #{self._msg_counter})")
 
-    def _render_trace(self, row_idx: int) -> None:
-        log = self.query_one("#trace", RichLog)
-        log.clear()
-        decision = self._decisions.get(row_idx)
-        trace = self._traces.get(row_idx, [])
-        log.write(Text(f"Row {row_idx}", style="bold magenta"))
-        if not decision:
-            log.write("(not yet processed)")
-            return
-        log.write(Text("Decision:", style="bold"))
-        for k in ("status", "request_type", "product_area"):
-            log.write(f"  {k}: {decision.get(k)}")
-        log.write(Text("Response:", style="bold"))
-        log.write(decision.get("response", ""))
-        log.write(Text("Justification:", style="bold"))
-        log.write(decision.get("justification", ""))
-        log.write(Text("Cited paths:", style="bold"))
-        for p in decision.get("cited_paths", []) or ["(none)"]:
-            log.write(f"  {p}")
-        log.write(Text("Tool trace:", style="bold"))
-        for i, e in enumerate(trace, 1):
-            log.write(f"  [{i}] {e['mode']}({e.get('args')}) -> {e['result_summary']}")
+        self._run_one(ticket)
+
+    # -- worker ----------------------------------------------------------- #
 
     @work(thread=True, exclusive=True)
-    def process_all(self) -> None:
-        for t in self.tickets:
-            local_trace: list[dict] = []
-            current_decision: dict[str, Any] = {}
+    def _run_one(self, ticket: Ticket) -> None:
+        local_trace: list[dict] = []
 
-            def cb(kind: str, payload: dict, _t=t, _local=local_trace, _decision=current_decision) -> None:
-                if kind == "start":
-                    self.call_from_thread(self._set_status, _t.row_index, "running")
-                elif kind == "rule":
-                    self.call_from_thread(self._set_status, _t.row_index, f"rule:{payload['reason']}")
-                elif kind == "tool":
-                    _local.append(payload)
-                    self.call_from_thread(self._bump_tools, _t.row_index, len(_local))
-                elif kind == "done":
-                    _decision.update(payload["decision"])
-                    self.call_from_thread(self._set_done, _t.row_index, payload["decision"], len(_local), payload["elapsed_s"])
-                elif kind == "error":
-                    self.call_from_thread(self._set_status, _t.row_index, "error")
+        def cb(kind: str, payload: dict) -> None:
+            if kind == "start":
+                return
+            if kind == "rule":
+                self.call_from_thread(self._on_rule, payload.get("reason", ""))
+            elif kind == "tool":
+                local_trace.append(payload)
+                self.call_from_thread(self._on_tool, payload)
+            elif kind == "done":
+                self.call_from_thread(
+                    self._on_done,
+                    payload["decision"],
+                    payload["elapsed_s"],
+                    payload["tool_calls"],
+                )
+            elif kind == "error":
+                self.call_from_thread(self._on_error, payload.get("message", ""))
 
-            decision = process_ticket(t, on_event=cb, run_dir=self._run_dir)
-            self._traces[t.row_index] = local_trace
-            self._decisions[t.row_index] = decision
-            self.call_from_thread(append_output_row, config.OUTPUT_CSV, t, decision)
+        try:
+            process_ticket(ticket, on_event=cb, run_dir=self._run_dir)
+        except Exception as e:  # noqa: BLE001
+            self.call_from_thread(self._on_error, f"{type(e).__name__}: {e}")
+        finally:
+            self.call_from_thread(self._on_finish)
 
-        self.call_from_thread(self._update_status_bar, "All rows processed.")
+    # -- UI handlers (main thread) --------------------------------------- #
 
-    def _set_status(self, row_idx: int, status: str) -> None:
-        table = self.query_one("#tickets", DataTable)
-        table.update_cell(self._row_keys[row_idx], "Status", status)
+    def _on_rule(self, reason: str) -> None:
+        log = self.query_one("#history", RichLog)
+        log.write(Text(f"[rule:{reason}]", style="yellow"))
 
-    def _bump_tools(self, row_idx: int, n: int) -> None:
-        table = self.query_one("#tickets", DataTable)
-        table.update_cell(self._row_keys[row_idx], "Tools", str(n))
+    def _on_tool(self, entry: dict) -> None:
+        log = self.query_one("#history", RichLog)
+        mode = entry.get("mode", "?")
+        args = _trim_args(entry.get("args"))
+        summary = entry.get("result_summary", "")
+        log.write(Text(f"[tool] {mode}({args}) -> {summary}", style="dim"))
 
-    def _set_done(self, row_idx: int, decision: dict, n_tools: int, elapsed_s: float) -> None:
-        table = self.query_one("#tickets", DataTable)
-        key = self._row_keys[row_idx]
-        table.update_cell(key, "Status", decision.get("status", ""))
-        table.update_cell(key, "Type", decision.get("request_type", ""))
-        table.update_cell(key, "Area", decision.get("product_area", ""))
-        table.update_cell(key, "Tools", str(n_tools))
-        table.update_cell(key, "Time", f"{elapsed_s:.1f}s")
+    def _on_done(self, decision: dict, elapsed_s: float, tool_calls: int) -> None:
+        log = self.query_one("#history", RichLog)
+        header = (
+            f"── Decision ({decision.get('status')} / "
+            f"{decision.get('request_type')} / "
+            f"{decision.get('product_area')}, "
+            f"{tool_calls} tool calls, {elapsed_s:.1f}s) ──"
+        )
+        log.write(Text(header, style="bold green"))
+        response = decision.get("response", "")
+        if response:
+            log.write(response)
+        justification = decision.get("justification", "")
+        if justification:
+            log.write(Text("Justification: ", style="bold") + Text(justification))
+        cited = decision.get("cited_paths") or []
+        if cited:
+            log.write(Text("Cited:", style="bold"))
+            for p in cited:
+                log.write(f"  {p}")
+        log.write(Text("─" * 60, style="dim"))
 
-    def _update_status_bar(self, text: str) -> None:
+    def _on_error(self, message: str) -> None:
+        log = self.query_one("#history", RichLog)
+        log.write(Text(f"[ERROR] {message}", style="bold red"))
+        log.write(Text("─" * 60, style="dim"))
+
+    def _on_finish(self) -> None:
+        self._busy = False
+        inp = self.query_one("#issue", Input)
+        inp.disabled = False
+        inp.focus()
+        self._set_status("Ready. Type a ticket and press Enter. Ctrl+L clears, q quits.")
+
+    def _set_status(self, text: str) -> None:
         self.query_one("#status_bar", Static).update(text)
 
 
-def run_tui(input_csv: Path, only_row: int | None = None) -> None:
-    app = TriageApp(input_csv=input_csv, only_row=only_row)
-    app.run()
+def run_tui() -> None:
+    TriageApp().run()

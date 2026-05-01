@@ -21,7 +21,7 @@ from agent.prompts import (
     PROMPT_INJECTION_REFUSAL,
     build_user_prompt,
 )
-from retrieval.kb_tool import get_trace, reset_trace
+from retrieval.kb_tool import get_trace, reset_trace, set_live_callback
 from runner.csv_io import Ticket, append_output_row, init_output_csv, read_tickets
 
 
@@ -210,6 +210,15 @@ def process_ticket(
     # Agent path.
     started = time.time()
     reset_trace()
+
+    # Stream tool calls live: every time the kb_tool finishes a call, the
+    # entry hits on_event immediately so the TUI / CLI can render it before
+    # the agent's next reasoning step.
+    if on_event:
+        set_live_callback(lambda entry: on_event("tool", entry))
+    else:
+        set_live_callback(None)
+
     prompt = build_user_prompt(issue=issue, subject=subject, company=ticket.company or "")
     try:
         agent = get_agent()
@@ -218,6 +227,7 @@ def process_ticket(
             config={"recursion_limit": config.MAX_TOOL_CALLS_PER_TICKET * 4 + 6},
         )
     except Exception as e:  # noqa: BLE001
+        set_live_callback(None)
         elapsed = time.time() - started
         traceback.print_exc()
         if on_event:
@@ -234,6 +244,8 @@ def process_ticket(
         if run_dir is not None:
             _write_trace(run_dir, ticket, decision, get_trace(), "agent_error", elapsed_s=elapsed)
         return decision
+    finally:
+        set_live_callback(None)
 
     elapsed = time.time() - started
     trace = get_trace()
@@ -263,8 +275,6 @@ def process_ticket(
     structured = _intent_override(structured, ticket)
 
     if on_event:
-        for entry in trace:
-            on_event("tool", entry)
         on_event("done", {"decision": structured, "elapsed_s": elapsed, "tool_calls": len(trace)})
 
     if run_dir is not None:

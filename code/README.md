@@ -94,14 +94,28 @@ python code/runner/eval_sample.py
 
 Prints a per-row diff for `status`, `request_type`, `product_area` plus a summary line. On the latest pass we score **10/10 status, 10/10 request_type, 7/8 product_area** (the one mismatch is a row where the ground truth label looks inconsistent with the ticket).
 
-With Textual TUI (live inspector, useful for demos):
+## Interactive TUI
 
 ```bash
-python code/main.py --run --tui
-# Press SPACE to start. ENTER on any row reveals the full tool trace.
+python code/main.py --tui
 ```
 
-Outputs:
+Chat-style REPL. Type a ticket, press Enter, watch retrieval calls stream and
+the structured decision render. Optional company prefix routes the retrieval
+filter:
+
+```
+hackerrank: my test won't open after sign-in
+claude: my conversation got deleted, can I recover private info?
+visa: my traveller's cheque was stolen in Lisbon
+```
+
+No prefix → company is left empty (the agent treats that as
+"Unknown / cross-domain"). The TUI does not read or write the CSV; per-message
+JSON traces are still written under `support_tickets/runs/tui_<timestamp>/`.
+Press `Ctrl+L` to clear, `q` to quit.
+
+Outputs (headless `--run`):
 - `support_tickets/output.csv` — predictions in the required 8-column format.
 - `support_tickets/runs/<timestamp>/row_NNN.json` — per-ticket audit trace (tool calls, decision, latency).
 

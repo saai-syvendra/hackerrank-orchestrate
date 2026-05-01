@@ -3,7 +3,7 @@
 Usage:
     python code/main.py --build-index           # build LanceDB index from data/
     python code/main.py --run                   # run pipeline on support_tickets.csv (headless, default)
-    python code/main.py --run --tui             # run with Textual TUI for live demo
+    python code/main.py --tui                   # interactive TUI (chat-style; no CSV)
     python code/main.py --run --sample          # run on sample_support_tickets.csv (10 rows)
     python code/main.py --run --row 5           # run a single row (1-indexed) for debugging
 """
@@ -54,7 +54,7 @@ def _check_keys(need_anthropic: bool = True, need_openai: bool = True, need_cohe
 @click.option("--build-index", "build_index", is_flag=True, help="Build the LanceDB index from data/.")
 @click.option("--run", "run_pipeline", is_flag=True, help="Run the agent pipeline on support_tickets.csv.")
 @click.option("--sample", "use_sample", is_flag=True, help="Use sample_support_tickets.csv instead of support_tickets.csv.")
-@click.option("--tui", is_flag=True, help="Launch the Textual TUI (default is headless).")
+@click.option("--tui", is_flag=True, help="Launch the interactive Textual TUI (chat-style; no CSV).")
 @click.option("--row", type=int, default=None, help="Run a single 1-indexed row only (debug).")
 @click.option("--rebuild", is_flag=True, help="Force rebuild the index even if it already exists.")
 def cli(build_index: bool, run_pipeline: bool, use_sample: bool, tui: bool, row: int | None, rebuild: bool) -> None:
@@ -66,8 +66,25 @@ def cli(build_index: bool, run_pipeline: bool, use_sample: bool, tui: bool, row:
         from ingest.builder import build_index as do_build
         do_build(force=rebuild)
         click.echo("Index built.")
-        if not run_pipeline:
+        if not (run_pipeline or tui):
             return
+
+    if tui:
+        # Build index lazily if missing.
+        if not config.LANCE_DIR.exists() or not any(config.LANCE_DIR.iterdir()):
+            click.echo("Index not found - building it now...")
+            _check_keys(need_anthropic=False, need_cohere=False)
+            from ingest.builder import build_index as do_build
+            do_build(force=False)
+        _check_keys()
+        if run_pipeline or use_sample or row is not None:
+            click.echo(
+                "Note: --tui is now an interactive REPL; --run/--sample/--row are ignored. "
+                "For batch CSV processing, use `--run` without `--tui`."
+            )
+        from tui.app import run_tui
+        run_tui()
+        return
 
     if run_pipeline:
         # Build index lazily if missing.
@@ -78,15 +95,11 @@ def cli(build_index: bool, run_pipeline: bool, use_sample: bool, tui: bool, row:
             do_build(force=False)
         _check_keys()
         input_csv = config.SAMPLE_CSV if use_sample else config.INPUT_CSV
-        if tui:
-            from tui.app import run_tui
-            run_tui(input_csv=input_csv, only_row=row)
-        else:
-            from runner.pipeline import run_headless
-            run_headless(input_csv=input_csv, only_row=row)
+        from runner.pipeline import run_headless
+        run_headless(input_csv=input_csv, only_row=row)
         return
 
-    if not (build_index or run_pipeline):
+    if not (build_index or run_pipeline or tui):
         click.echo(cli.get_help(click.Context(cli)))
 
 

@@ -10,7 +10,7 @@ Per the design doc, this is read-only — there is no write mode.
 from __future__ import annotations
 
 import json
-from typing import Any, Literal
+from typing import Any, Callable, Literal, Optional
 
 from langchain_core.tools import tool
 
@@ -21,6 +21,7 @@ from retrieval.search import search as _search
 
 # Module-level state captured per-invocation so the pipeline / TUI can show citations.
 _LAST_TRACE: list[dict] = []
+_LIVE_CB: Optional[Callable[[dict], None]] = None
 
 
 def reset_trace() -> None:
@@ -31,8 +32,26 @@ def get_trace() -> list[dict]:
     return list(_LAST_TRACE)
 
 
+def set_live_callback(cb: Optional[Callable[[dict], None]]) -> None:
+    """Install a callback that fires the moment a tool invocation finishes.
+
+    Pass ``None`` to clear. The callback receives the same dict shape that
+    ``get_trace()`` returns: ``{"mode", "args", "result_summary"}``.
+    """
+    global _LIVE_CB
+    _LIVE_CB = cb
+
+
 def _record(mode: str, args: dict, result_summary: str) -> None:
-    _LAST_TRACE.append({"mode": mode, "args": args, "result_summary": result_summary})
+    entry = {"mode": mode, "args": args, "result_summary": result_summary}
+    _LAST_TRACE.append(entry)
+    cb = _LIVE_CB
+    if cb is not None:
+        try:
+            cb(entry)
+        except Exception:  # noqa: BLE001
+            # A misbehaving live consumer must not break the agent loop.
+            pass
 
 
 @tool(parse_docstring=True)

@@ -1,0 +1,39 @@
+# Dependencies for the support triage agent.
+# Python 3.11+ required.
+# Loose ranges; exact versions captured in requirements.lock.txt after install.
+
+# Agent framework
+deepagents>=0.2.5
+langchain>=1.2.0
+langchain-anthropic>=1.0.0
+langchain-core>=1.0.0
+langchain-openai>=1.0.0
+langgraph>=1.0.0
+
+# LLM providers
+anthropic>=0.71
+openai>=2.0
+cohere>=5.20
+
+# Vector store + retrieval
+lancedb>=0.27
+pyarrow>=21.0
+tantivy>=0.25
+
+# TUI
+textual>=0.86
+rich>=14.0
+
+# Markdown / parsing
+pyyaml>=6.0
+python-frontmatter>=1.1
+markdown-it-py>=4.0
+beautifulsoup4>=4.14
+
+# Language detection
+langdetect>=1.0.9
+
+# CLI / utils
+click>=8.0
+tenacity>=9.0
+python-dotenv>=1.0

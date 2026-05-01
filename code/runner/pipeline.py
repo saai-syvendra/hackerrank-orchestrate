@@ -16,6 +16,7 @@ from agent.builder import get_agent
 from agent.middleware.citation_guard import enforce_citations
 from agent.middleware.prompt_injection import looks_like_prompt_injection
 from agent.prompts import (
+    ESCALATION_RESPONSE,
     OUT_OF_SCOPE_RESPONSE,
     PLEASANTRY_RESPONSE,
     PROMPT_INJECTION_REFUSAL,
@@ -62,6 +63,20 @@ def _empty(issue: str, subject: str) -> bool:
     return not (issue or "").strip() and not (subject or "").strip()
 
 
+def _too_vague(issue: str, subject: str, company: str) -> bool:
+    """A ticket with no company AND a tiny body cannot be triaged usefully —
+    short-circuit before calling the agent so we don't burn a useless search.
+    Example: 'it's not working, help' with company=''.
+    """
+    if company and company.strip():
+        return False
+    body = ((issue or "").strip() + " " + (subject or "").strip()).strip()
+    if not body:
+        return False
+    words = body.split()
+    return len(words) <= 6
+
+
 # --------------------------------------------------------------------------- #
 # Per-ticket processing.
 # --------------------------------------------------------------------------- #
@@ -93,6 +108,16 @@ def _short_circuit_decision(reason: str) -> dict:
             "product_area": "general",
             "response": "Could you share more detail about the issue you're facing? I've routed this to a human in case the original message was lost.",
             "justification": "Ticket body and subject are both empty; cannot triage automatically.",
+            "cited_paths": [],
+        }
+    if reason == "too_vague":
+        return {
+            "status": "escalated",
+            "request_type": "invalid",
+            "product_area": "general",
+            "response": "Could you share which platform you're using (HackerRank, Claude, or Visa) and what isn't working? Routing to a human while we wait for more detail.",
+            "justification": "Ticket lacks a company / product hint and the body is too short to triage; "
+            "no corpus article can be reliably matched.",
             "cited_paths": [],
         }
     if reason == "prompt_injection":
@@ -135,31 +160,22 @@ def _coerce_decision(d: dict) -> dict:
     return out
 
 
-def _intent_override(decision: dict, ticket: Ticket) -> dict:
-    """Tighten product_area when the ticket text obviously points at a different
-    canonical bucket than the article's directory. Three pinned rules; deterministic.
+def _trim_escalation(decision: dict) -> dict:
+    """Safety net for the escalation response contract (≤35 words).
 
-    These reflect the GT pattern: choose the slug matching what the user is asking
-    about, not the file path of the cited article.
+    The system prompt asks for 1-2 sentences, but if the model overshoots we
+    swap in the canned ESCALATION_RESPONSE so the user-facing reply stays
+    crisp. The agent's reasoning is preserved in `justification`.
     """
-    if decision["status"] != "replied":
+    if decision.get("status") != "escalated":
         return decision
-    blob = " ".join([
-        ticket.issue or "",
-        ticket.subject or "",
-        decision.get("response", ""),
-    ]).lower()
-    pa = decision.get("product_area")
-
-    if pa == "conversation_management" and ("private" in blob or "privacy" in blob):
-        decision["product_area"] = "privacy"
-    elif pa == "consumer" and (
-        "traveller" in blob or "traveler" in blob
-        or "abroad" in blob or "lisbon" in blob or "overseas" in blob
-    ):
-        decision["product_area"] = "travel_support"
-    elif pa == "account_settings" and "community" in blob:
-        decision["product_area"] = "community"
+    response = (decision.get("response") or "").strip()
+    if not response:
+        decision["response"] = ESCALATION_RESPONSE
+        return decision
+    if len(response.split()) > 35:
+        decision["_trimmed_response"] = response
+        decision["response"] = ESCALATION_RESPONSE
     return decision
 
 
@@ -195,6 +211,8 @@ def process_ticket(
         rule_reason = "out_of_scope"
     elif looks_like_prompt_injection(blob):
         rule_reason = "prompt_injection"
+    elif _too_vague(issue, subject, ticket.company):
+        rule_reason = "too_vague"
 
     if rule_reason:
         if on_event:
@@ -272,7 +290,7 @@ def process_ticket(
 
     structured = _coerce_decision(structured)
     structured = enforce_citations(structured, trace)
-    structured = _intent_override(structured, ticket)
+    structured = _trim_escalation(structured)
 
     if on_event:
         on_event("done", {"decision": structured, "elapsed_s": elapsed, "tool_calls": len(trace)})

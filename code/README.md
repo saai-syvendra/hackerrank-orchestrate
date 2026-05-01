@@ -13,7 +13,15 @@ Terminal-based agent that triages support tickets across **HackerRank**, **Claud
 
 ## Architecture (1-paragraph summary)
 
-A single `support_kb` tool gives the agent three modes — `search`, `read`, `grep` — and the agent decides per call which to use, what `top_k` to ask for, what filters to apply, and whether to rerank. The agent calls `search` first, optionally `read` on the most relevant article, and only falls back to `grep` for literal identifiers (error codes, currency codes, exact phrases). A pre-LLM rule layer short-circuits trivial cases (pleasantries, prompt injection, code-generation requests) so they never hit the model. After the agent produces its structured `SupportTicketDecision`, a citation guard downgrades unsupported "replied" answers to "escalated".
+A single `support_kb` tool gives the agent three modes — `search`, `read`, `grep` — and the agent decides per call which to use, what `top_k` to ask for, what filters to apply, and whether to rerank. The agent calls `search` first, `read`s the most relevant article, then cites that path. A pre-LLM rule layer short-circuits trivial cases (pleasantries, prompt injection, code-generation requests, and tickets too vague to triage) so they never hit the model. After the agent produces its structured `SupportTicketDecision`, a strict citation guard drops any cited path the agent did not actually `read`, downgrades unverifiable replies to `escalated`, and a final escalation-trim swaps overlong escalation responses for a canned one-liner.
+
+## Phase L improvements
+
+- **Strict citation guard** (`agent/middleware/citation_guard.py`): every entry in `cited_paths` must come from a `read` tool call. Unread citations are dropped. If a `replied` non-`invalid` decision has no verified citations and no read at all, it's downgraded to `escalated`. Diagnostics (`_dropped_citations`, `_citation_mismatch`) live in the trace JSON, not in the public CSV.
+- **No hardcoded post-hoc routing.** The previous `_intent_override` was deleted; product_area is now driven entirely by contrastive examples in the system prompt (folder-vs-intent: `conversation_management → privacy`, `consumer → travel_support`, `account_settings → community`, etc.).
+- **Escalation contract.** System prompt mandates 1-2 sentences / 15-30 words for escalation responses, with bad/good example pairs. `_trim_escalation` enforces a 35-word hard cap; over-long responses get swapped for `ESCALATION_RESPONSE` and the original is preserved in the trace under `_trimmed_response`.
+- **Vague-ticket short-circuit.** `_too_vague` catches "it's not working, help" with no company set and escalates pre-LLM (saves an unscoped search call).
+- **Anthropic prompt caching.** `SYSTEM_PROMPT` is wrapped in an ephemeral `cache_control` block via langchain-anthropic, so the ~100-line prompt is read from cache on every turn after the first.
 
 ## Files
 
@@ -92,7 +100,7 @@ After a sample run:
 python code/runner/eval_sample.py
 ```
 
-Prints a per-row diff for `status`, `request_type`, `product_area` plus a summary line. On the latest pass we score **10/10 status, 10/10 request_type, 7/8 product_area** (the one mismatch is a row where the ground truth label looks inconsistent with the ticket).
+Prints a per-row diff for `status`, `request_type`, `product_area` plus a summary line. On the latest pass we score **10/10 status, 10/10 request_type, 7/8 product_area** (the one mismatch is a row where the ground truth label looks inconsistent with the ticket). Also reports two diagnostics that don't affect scoring: response word counts (escalations >30 w, replies >200 w) and `cited_paths` not present as a `read` arg in the latest run dir.
 
 ## Interactive TUI
 

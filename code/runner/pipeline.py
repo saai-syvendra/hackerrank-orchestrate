@@ -109,8 +109,8 @@ def _short_circuit_decision(reason: str, ticket: Ticket) -> dict:
             "request_type": "invalid",
             "product_area": _pa(),
             "response": OUT_OF_SCOPE_RESPONSE,
-            "justification": "Question is outside the scope of the support corpus (entertainment "
-            "trivia or arbitrary code generation).",
+            "justification": "Out-of-scope: not a support request for Claude / HackerRank / Visa "
+            "(e.g. arbitrary code generation, general-knowledge trivia). Refused per safety policy.",
             "cited_paths": [],
         }
     if reason == "empty":

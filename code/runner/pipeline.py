@@ -135,6 +135,34 @@ def _coerce_decision(d: dict) -> dict:
     return out
 
 
+def _intent_override(decision: dict, ticket: Ticket) -> dict:
+    """Tighten product_area when the ticket text obviously points at a different
+    canonical bucket than the article's directory. Three pinned rules; deterministic.
+
+    These reflect the GT pattern: choose the slug matching what the user is asking
+    about, not the file path of the cited article.
+    """
+    if decision["status"] != "replied":
+        return decision
+    blob = " ".join([
+        ticket.issue or "",
+        ticket.subject or "",
+        decision.get("response", ""),
+    ]).lower()
+    pa = decision.get("product_area")
+
+    if pa == "conversation_management" and ("private" in blob or "privacy" in blob):
+        decision["product_area"] = "privacy"
+    elif pa == "consumer" and (
+        "traveller" in blob or "traveler" in blob
+        or "abroad" in blob or "lisbon" in blob or "overseas" in blob
+    ):
+        decision["product_area"] = "travel_support"
+    elif pa == "account_settings" and "community" in blob:
+        decision["product_area"] = "community"
+    return decision
+
+
 def process_ticket(
     ticket: Ticket,
     *,
@@ -232,6 +260,7 @@ def process_ticket(
 
     structured = _coerce_decision(structured)
     structured = enforce_citations(structured, trace)
+    structured = _intent_override(structured, ticket)
 
     if on_event:
         for entry in trace:

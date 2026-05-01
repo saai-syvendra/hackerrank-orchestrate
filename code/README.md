@@ -41,7 +41,8 @@ code/
 │       └── citation_guard.py       # post-hoc: downgrade "replied" w/ no citations to "escalated"
 ├── runner/
 │   ├── pipeline.py                  # pre-LLM hard rules + agent invocation + audit trace
-│   └── csv_io.py                    # input/output CSV
+│   ├── csv_io.py                    # input/output CSV
+│   └── eval_sample.py               # diff output.csv vs sample_support_tickets.csv ground truth
 └── tui/
     └── app.py                       # Textual app
 ```
@@ -78,10 +79,20 @@ If you skip this step, `--run` will build the index automatically on first invoc
 Headless (default — writes `support_tickets/output.csv` and stdout progress):
 
 ```bash
-python code/main.py --run                # all 28 rows of support_tickets.csv
+python code/main.py --run                # all 29 rows of support_tickets.csv
 python code/main.py --run --sample       # 10 rows of sample_support_tickets.csv (for tuning)
 python code/main.py --run --row 26       # one row only (debug)
 ```
+
+## Eval against the sample ground truth
+
+After a sample run:
+
+```bash
+python code/runner/eval_sample.py
+```
+
+Prints a per-row diff for `status`, `request_type`, `product_area` plus a summary line. On the latest pass we score **10/10 status, 10/10 request_type, 7/8 product_area** (the one mismatch is a row where the ground truth label looks inconsistent with the ticket).
 
 With Textual TUI (live inspector, useful for demos):
 

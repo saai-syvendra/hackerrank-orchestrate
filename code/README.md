@@ -22,6 +22,7 @@ A single `support_kb` tool gives the agent three modes — `search`, `read`, `gr
 - **Escalation contract.** System prompt mandates 1-2 sentences / 15-30 words for escalation responses, with bad/good example pairs. `_trim_escalation` enforces a 35-word hard cap; over-long responses get swapped for `ESCALATION_RESPONSE` and the original is preserved in the trace under `_trimmed_response`.
 - **Vague-ticket short-circuit.** `_too_vague` catches "it's not working, help" with no company set and escalates pre-LLM (saves an unscoped search call).
 - **Anthropic prompt caching.** `SYSTEM_PROMPT` is wrapped in an ephemeral `cache_control` block via langchain-anthropic, so the ~100-line prompt is read from cache on every turn after the first.
+- **Haiku-classified short-circuit slugs.** Pre-LLM rule paths (pleasantry, out-of-scope, too_vague, prompt_injection) used to stamp `product_area="general"` and throw away the only signal we had about where the ticket should be filed. They now route through a single Haiku 4.5 classification call (`agent/classifier.py`) over the fixed `KNOWN_LABELS` list. Result is cached on disk by `sha256(company + subject + issue)`. Tight 10s timeout + `general` fallback so a hung classifier never blocks the pipeline. Closed the last sample-eval gap (sample row 7 trivia → `conversation_management`).
 
 ## Files
 

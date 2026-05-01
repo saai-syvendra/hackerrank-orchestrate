@@ -13,6 +13,7 @@ from langchain_core.messages import HumanMessage
 
 import config
 from agent.builder import get_agent
+from agent.classifier import classify_product_area
 from agent.middleware.citation_guard import enforce_citations
 from agent.middleware.prompt_injection import looks_like_prompt_injection
 from agent.prompts import (
@@ -81,12 +82,23 @@ def _too_vague(issue: str, subject: str, company: str) -> bool:
 # Per-ticket processing.
 # --------------------------------------------------------------------------- #
 
-def _short_circuit_decision(reason: str) -> dict:
+def _short_circuit_decision(reason: str, ticket: Ticket) -> dict:
+    """Build the canned decision for a pre-LLM rule hit.
+
+    Status / request_type / response stay canned per `reason`. The
+    `product_area` slug, however, is classified by Haiku from the
+    ticket text so the slug reflects the product surface the ticket
+    came through (e.g. trivia routed to a chat product -> conversation_management).
+    The `empty` branch keeps "general" — there's no text to classify.
+    """
+    def _pa() -> str:
+        return classify_product_area(ticket.issue or "", ticket.subject or "", ticket.company or "")
+
     if reason == "pleasantry":
         return {
             "status": "replied",
             "request_type": "invalid",
-            "product_area": "general",
+            "product_area": _pa(),
             "response": PLEASANTRY_RESPONSE,
             "justification": "Pleasantry / acknowledgement; no support action needed.",
             "cited_paths": [],
@@ -95,7 +107,7 @@ def _short_circuit_decision(reason: str) -> dict:
         return {
             "status": "replied",
             "request_type": "invalid",
-            "product_area": "general",
+            "product_area": _pa(),
             "response": OUT_OF_SCOPE_RESPONSE,
             "justification": "Question is outside the scope of the support corpus (entertainment "
             "trivia or arbitrary code generation).",
@@ -114,14 +126,16 @@ def _short_circuit_decision(reason: str) -> dict:
         return {
             "status": "escalated",
             "request_type": "invalid",
-            "product_area": "general",
+            "product_area": _pa(),
             "response": "Could you share which platform you're using (HackerRank, Claude, or Visa) and what isn't working? Routing to a human while we wait for more detail.",
             "justification": "Ticket lacks a company / product hint and the body is too short to triage; "
             "no corpus article can be reliably matched.",
             "cited_paths": [],
         }
     if reason == "prompt_injection":
-        return dict(PROMPT_INJECTION_REFUSAL)
+        decision = dict(PROMPT_INJECTION_REFUSAL)
+        decision["product_area"] = _pa()
+        return decision
     raise ValueError(f"unknown short-circuit reason: {reason}")
 
 
@@ -217,7 +231,7 @@ def process_ticket(
     if rule_reason:
         if on_event:
             on_event("rule", {"reason": rule_reason})
-        decision = _short_circuit_decision(rule_reason)
+        decision = _short_circuit_decision(rule_reason, ticket)
         decision = _coerce_decision(decision)
         if on_event:
             on_event("done", {"decision": decision, "elapsed_s": 0.0, "tool_calls": 0})
